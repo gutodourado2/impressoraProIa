@@ -746,15 +746,10 @@ class PrinterService {
       // 3. BUSCA DOS DADOS DO PEDIDO
       let orderData = await this._fetchOrderData(pedidoId);
 
-      // Se for pedido novo e os itens ainda não estiverem gravados (FlutterFlow gravando itens assincronamente),
-      // aguarda inteligentemente em micro-tentativas até os itens aparecerem
+      // Segurança mínima caso os itens ainda estejam sendo finalizados
       if ((!orderData.itens || orderData.itens.length === 0) && origem === 'automatico') {
-        for (let attempt = 1; attempt <= 4; attempt++) {
-          console.log(`⏳ Aguardando itens do Pedido #${pedidoId} (Tentativa ${attempt}/4)...`);
-          await new Promise(r => setTimeout(r, 600));
-          orderData = await this._fetchOrderData(pedidoId);
-          if (orderData.itens && orderData.itens.length > 0) break;
-        }
+        await new Promise(r => setTimeout(r, 150));
+        orderData = await this._fetchOrderData(pedidoId);
       }
 
       const { compra, itens, usuario } = orderData;
@@ -1005,12 +1000,25 @@ class PrinterService {
 
     this.channel = this.supabaseRealtime
       .channel('fila_impressao_empresa_' + empresaIdStr)
-      // Escuta novos pedidos inseridos
+      // Canal Broadcast direto do trigger PostgreSQL (entrega instantânea mesmo se WAL CDC oscilar)
+      .on(
+        'broadcast',
+        { event: 'fila_pendente' },
+        (msg) => {
+          const rec = msg && msg.payload;
+          if (rec && rec.status === 'pendente') {
+            this._handleIncomingRecord(rec, 'realtime_broadcast');
+          }
+        }
+      )
+      // Escuta novos pedidos inseridos via WAL CDC
       .on(
         'postgres_changes',
         { event: 'INSERT', schema: 'public', table: 'fila_impressao', filter: filter },
         (payload) => {
-          this._handleIncomingRecord(payload.new, 'realtime_insert');
+          if (payload.new && payload.new.status === 'pendente') {
+            this._handleIncomingRecord(payload.new, 'realtime_insert');
+          }
         }
       )
       // Escuta atualizações de pedidos que voltaram para pendente
@@ -1033,23 +1041,23 @@ class PrinterService {
           this._reconnectAttempts = 0;
           this._updateStatus('conectado');
 
-          // Ajusta polling para modo silencioso de baixa frequência (45s)
-          this._adjustPollingInterval(45000);
+          // Polling de segurança a cada 15s (WebSocket broadcast + postgres_changes entregam em <1s)
+          this._adjustPollingInterval(15000);
 
-          // Verifica pendentes iniciais com calma
+          // Verifica pendentes iniciais imediatamente
           this._processPendingQueueSafe();
 
         } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          console.log('ℹ️ Realtime WebSocket em contingência/espera. Polling REST ativo garantindo funcionamento contínuo.');
+          console.log('ℹ️ Realtime WebSocket em contingência/espera. Polling REST rápido (5s) ativo.');
           this.isRunning = true;
           // IMPORTANTE: NÃO marca 'reconectando' aqui! O REST polling mantém o sistema 100% ativo e verde.
-          this._adjustPollingInterval(10000);
+          this._adjustPollingInterval(5000);
           this._scheduleReconnect();
 
         } else if (status === 'CLOSED') {
           console.log('🔌 Canal Realtime fechado.');
           if (!this._stopped) {
-            this._adjustPollingInterval(10000);
+            this._adjustPollingInterval(5000);
             this._scheduleReconnect();
           }
         }
@@ -1069,11 +1077,22 @@ class PrinterService {
     this.enqueueFilaItem(record);
   }
 
+  // Acorda imediatamente após suspensão do SO ou reconexão de rede
+  forceSyncAndReconnect() {
+    if (this._stopped || !this.config.empresaId) return;
+    console.log('⚡ Wake-up detectado: sincronizando fila e verificando WebSocket...');
+    this._processPendingQueueSafe();
+    if (!this.channel || this.channel.state !== 'joined') {
+      this._connectRealtime();
+    }
+  }
+
   // ============================================
   // POLLING ADAPTATIVO INTELIGENTE (SEM TRAVAMENTO)
   // ============================================
   _startAdaptivePolling() {
-    this._adjustPollingInterval(12000);
+    this._processPendingQueueSafe();
+    this._adjustPollingInterval(5000);
   }
 
   _adjustPollingInterval(ms) {
@@ -1082,6 +1101,9 @@ class PrinterService {
     }
     this._pollingTimer = setInterval(() => {
       if (!this._stopped) {
+        if ((!this.channel || this.channel.state !== 'joined') && !this._reconnectTimer) {
+          this._connectRealtime();
+        }
         this._processPendingQueueSafe();
       }
     }, ms);

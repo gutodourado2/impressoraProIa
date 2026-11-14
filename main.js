@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, Notification, shell } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, Notification, shell, powerSaveBlocker, powerMonitor } = require('electron');
 const path = require('path');
 const Store = require('electron-store');
 const AutoLaunch = require('auto-launch');
@@ -405,6 +405,19 @@ app.whenReady().then(() => {
 
   // Define o nome do app na barra de menu (macOS)
   app.setName('ProIA Delivery Print');
+
+  // Evita que o SO suspenda timers/WebSockets quando o app fica minimizado na bandeja
+  try {
+    powerSaveBlocker.start('prevent-app-suspension');
+  } catch (e) {
+    console.log('⚠️ Aviso powerSaveBlocker:', e.message);
+  }
+
+  powerMonitor.on('resume', () => {
+    if (printerService) {
+      printerService.forceSyncAndReconnect();
+    }
+  });
 
   createWindow();
   createTray();
