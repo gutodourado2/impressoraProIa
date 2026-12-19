@@ -238,7 +238,7 @@ class EscPosReceiptBuilder(private val config: PrinterConfig) {
         out.write(lineSpaceBody)
         val pedidoId = compra.opt("id")?.toString() ?: ""
         out.write(bodyBold)
-        out.writeLine("COMANDA OPERACIONAL #$pedidoId")
+        out.writeLine("PEDIDO #$pedidoId")
         out.write(bodyNormal)
         out.writeLine(formatDataComanda(compra.optString("created_at", "")))
         writeSeparator()

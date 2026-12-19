@@ -539,7 +539,7 @@ class PrinterService {
 
     parts.push(lineSpaceBody);
     parts.push(bodyBold);
-    pushLine(`COMANDA OPERACIONAL #${compra.id}`);
+    pushLine(`PEDIDO #${compra.id}`);
     parts.push(bodyNormal);
     pushLine(this.formatDataComanda(compra.created_at));
     pushSeparator();
