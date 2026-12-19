@@ -107,29 +107,105 @@ class PrinterService {
     return false;
   }
 
+  // Largura útil em caracteres (colunas) para Font A
+  getColumns() {
+    return String(this.config.paperWidth) === '58' ? 32 : 48;
+  }
+
+  // Formata moeda no padrão brasileiro (ex: R$ 88,00)
+  formatBRL(val) {
+    const num = Number(val || 0);
+    return 'R$ ' + num.toFixed(2).replace('.', ',');
+  }
+
+  // Formata data no padrão "19/12/2026 as 17:12"
+  formatDataComanda(isoDate) {
+    const d = isoDate ? new Date(isoDate) : new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} as ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  // Quebra texto por palavras sem cortar no meio
+  wrapText(text, maxWidth) {
+    const clean = this.removeAcentos(text).replace(/\s+/g, ' ').trim();
+    if (!clean) return [];
+    const words = clean.split(' ');
+    const lines = [];
+    let current = '';
+
+    for (const word of words) {
+      if (!current) {
+        if (word.length <= maxWidth) {
+          current = word;
+        } else {
+          // Palavra maior que a linha: divide apenas quando inevitável
+          let rem = word;
+          while (rem.length > maxWidth) {
+            lines.push(rem.slice(0, maxWidth));
+            rem = rem.slice(maxWidth);
+          }
+          current = rem;
+        }
+      } else if (current.length + 1 + word.length <= maxWidth) {
+        current += ' ' + word;
+      } else {
+        lines.push(current);
+        current = word;
+      }
+    }
+    if (current) lines.push(current);
+    return lines;
+  }
+
+  // Formata duas colunas (esquerda + direita) com word-wrap na esquerda
+  formatTwoColumns(leftText, rightText, width) {
+    const left = this.removeAcentos(leftText).replace(/\s+/g, ' ').trim();
+    const right = this.removeAcentos(rightText).trim();
+    const minGap = 2;
+    const maxFirstLeft = Math.max(8, width - right.length - minGap);
+    const wrappedLeft = this.wrapText(left, maxFirstLeft);
+    if (wrappedLeft.length === 0) {
+      return [right.padStart(width, ' ')];
+    }
+    const first = wrappedLeft[0];
+    const spaces = Math.max(1, width - first.length - right.length);
+    const result = [first + ' '.repeat(spaces) + right];
+    for (let i = 1; i < wrappedLeft.length; i++) {
+      result.push(wrappedLeft[i]);
+    }
+    return result;
+  }
+
+  // Separa sufixo "[Adicionais: ...]" caso já venha embutido no nome do produto
+  extractEmbeddedAdicionais(nomeProduto) {
+    const match = String(nomeProduto || '').match(/^(.*?)\s*\[Adicionais:\s*(.+?)\]\s*$/i);
+    if (!match) {
+      return { cleanName: String(nomeProduto || '').trim(), embedded: [] };
+    }
+    const cleanName = match[1].trim();
+    const rawList = match[2].split(',').map(s => s.trim()).filter(Boolean);
+    return { cleanName, embedded: rawList };
+  }
+
   // Tamanho base da fonte ESC/POS (controla o corpo do cupom)
   getFontCommand() {
     switch (this.config.fontSize) {
       case 'pequena':
-        return Buffer.from([0x1B, 0x21, 0x00]); // Font A Normal (12x24) - compacto e 100% legível
+        return Buffer.from([0x1B, 0x21, 0x01]); // Font B compacta
       case 'grande':
-        return Buffer.from([0x1B, 0x21, 0x18]); // Font A Dupla Altura + Negrito (12x48) - grande e bem destacado
-      default: // media
-        return Buffer.from([0x1B, 0x21, 0x08]); // Font A Negrito (12x24) - encorpado, nítido e com alto contraste
+        return Buffer.from([0x1B, 0x21, 0x08]); // Font A Negrito
+      default: // media (padrão premium)
+        return Buffer.from([0x1B, 0x21, 0x00]); // Font A Normal limpa
     }
   }
 
   // Largura do separador baseado no papel
   getSeparator() {
-    return this.config.paperWidth === '58'
-      ? '--------------------------------'
-      : '================================================';
+    return '-'.repeat(this.getColumns());
   }
 
   getDoubleSeparator() {
-    return this.config.paperWidth === '58'
-      ? '================================'
-      : '================================================';
+    return '='.repeat(this.getColumns());
   }
 
   // Detecta impressora USB (Mac/Linux)
@@ -370,231 +446,217 @@ class PrinterService {
   }
 
   // ============================================
-  // MONTAGEM DO CUPOM (ESC/POS)
+  // MONTAGEM DO CUPOM PREMIUM (ESC/POS)
+  // Visual limpo inspirado na Comanda Operacional do ProIA Gestão
   // ============================================
   buildReceipt(compra, itens, usuario = null, isSegundaVia = false) {
     const parts = [];
+    const cols = this.getColumns();
     const sep = this.getSeparator();
-    const dsep = this.getDoubleSeparator();
-    const fontCmd = this.getFontCommand();
     const isGrande = this.config.fontSize === 'grande';
     const isPequena = this.config.fontSize === 'pequena';
-    const is80mm = String(this.config.paperWidth) === '80';
+    const bodyFont = this.getFontCommand();
+    const boldOn = Buffer.from([0x1B, 0x45, 0x01]);
+    const boldOff = Buffer.from([0x1B, 0x45, 0x00]);
+    const alignLeft = Buffer.from([0x1B, 0x61, 0x00]);
+    const alignCenter = Buffer.from([0x1B, 0x61, 0x01]);
+    const normalMode = Buffer.from([0x1B, 0x21, 0x00]);
 
-    // Reset impressora
+    const pushLine = (txt) => parts.push(Buffer.from(txt + '\n', 'ascii'));
+    const pushLabelValue = (label, value) => {
+      const fullText = `${label} ${this.removeAcentos(value)}`;
+      const lines = this.wrapText(fullText, cols);
+      lines.forEach((line, idx) => {
+        if (idx === 0 && line.startsWith(label)) {
+          parts.push(boldOn);
+          parts.push(Buffer.from(label, 'ascii'));
+          parts.push(boldOff);
+          pushLine(line.slice(label.length));
+        } else {
+          pushLine(line);
+        }
+      });
+    };
+
+    // Reset impressora + Code Page PC437 + letter-spacing compacto (0) + line-spacing elegante
     parts.push(Buffer.from([0x1B, 0x40]));
-    // Code Page PC437
     parts.push(Buffer.from([0x1B, 0x74, 0x00]));
+    parts.push(Buffer.from([0x1B, 0x20, 0x00])); // ESC SP 0 (letras mais juntas e limpas)
+    parts.push(Buffer.from([0x1B, 0x33, 28]));   // ESC 3 28 (entrelinha equilibrada)
 
     // --- SEGUNDA VIA CABEÇALHO ---
     if (isSegundaVia) {
-      parts.push(Buffer.from([0x1B, 0x61, 0x01])); // Centralizar
-      parts.push(Buffer.from([0x1B, 0x21, 0x30])); // Negrito + Duplo
-      parts.push(Buffer.from('*** SEGUNDA VIA ***\n', 'ascii'));
-      parts.push(Buffer.from([0x1B, 0x21, 0x00])); // Reset
-      parts.push(Buffer.from(dsep + '\n', 'ascii'));
+      parts.push(alignCenter);
+      parts.push(Buffer.from([0x1B, 0x21, 0x08]));
+      pushLine('*** SEGUNDA VIA ***');
+      parts.push(normalMode);
+      pushLine(sep);
     }
 
-    // --- CABEÇALHO: Nome da Loja ---
-    parts.push(Buffer.from([0x1B, 0x61, 0x01])); // Centralizar
+    // --- CABEÇALHO PREMIUM CENTRALIZADO ---
+    parts.push(alignCenter);
+    const nomeLoja = !this.isVazio(this.config.nomeLoja)
+      ? this.removeAcentos(this.config.nomeLoja).toUpperCase()
+      : 'PROIA DELIVERY';
 
-    if (this.config.nomeLoja && !this.isVazio(this.config.nomeLoja)) {
-      parts.push(Buffer.from([0x1B, 0x21, 0x30])); // Negrito + Duplo
-      parts.push(Buffer.from(this.removeAcentos(this.config.nomeLoja) + '\n', 'ascii'));
-      parts.push(Buffer.from([0x1B, 0x21, 0x00])); // Reset
+    // Nome da loja com destaque proporcional (dupla largura+altura se couber em 1 linha)
+    if (nomeLoja.length <= Math.floor(cols / 2)) {
+      parts.push(Buffer.from([0x1B, 0x21, 0x38])); // Dupla altura + dupla largura + negrito
+      pushLine(nomeLoja);
+    } else {
+      parts.push(Buffer.from([0x1B, 0x21, 0x18])); // Dupla altura + negrito
+      for (const l of this.wrapText(nomeLoja, cols)) pushLine(l);
     }
 
-    parts.push(Buffer.from([0x1B, 0x21, 0x00]));
-    parts.push(Buffer.from(dsep + '\n', 'ascii'));
+    parts.push(normalMode);
+    parts.push(boldOn);
+    pushLine(`COMANDA OPERACIONAL #${compra.id}`);
+    parts.push(boldOff);
+    pushLine(this.formatDataComanda(compra.created_at));
+    pushLine(sep);
 
-    // Título NOVO PEDIDO
-    parts.push(Buffer.from([0x1B, 0x21, 0x30])); // Negrito + Duplo
-    parts.push(Buffer.from('NOVO PEDIDO\n', 'ascii'));
-    parts.push(Buffer.from([0x1B, 0x21, 0x00]));
+    // --- DADOS DO CLIENTE E ENTREGA ---
+    parts.push(alignLeft);
+    parts.push(bodyFont);
 
-    parts.push(Buffer.from('#' + compra.id + '\n', 'ascii'));
-    parts.push(Buffer.from(dsep + '\n', 'ascii'));
-
-    // Alinhar esquerda + fonte selecionada
-    parts.push(Buffer.from([0x1B, 0x61, 0x00]));
-    parts.push(fontCmd);
-
-    // --- DATA ---
-    const dataConvertida = compra.created_at
-      ? new Date(compra.created_at).toLocaleString('pt-BR')
-      : new Date().toLocaleString('pt-BR');
-    parts.push(Buffer.from('Data: ' + dataConvertida + '\n', 'ascii'));
-    parts.push(Buffer.from([0x1B, 0x21, 0x00]));
-    parts.push(Buffer.from(dsep + '\n', 'ascii'));
-
-    // --- CLIENTE ---
     let clienteNome = 'Cliente';
-    if (usuario && usuario.nome) {
+    if (usuario && !this.isVazio(usuario.nome)) {
       clienteNome = usuario.nome;
-    } else if (compra.nome_cliente) {
+    } else if (!this.isVazio(compra.nome_cliente)) {
       clienteNome = compra.nome_cliente;
     }
 
-    let contactLabel = 'Contato';
-    let clienteContato = 'Nao informado';
-
-    if (usuario && usuario.telefone) {
-      clienteContato = usuario.telefone;
-      contactLabel = 'Tel';
-    } else if (compra.telefone_cliente) {
-      clienteContato = compra.telefone_cliente;
-      contactLabel = 'Tel';
-    } else if (usuario && usuario.email) {
-      clienteContato = usuario.email;
-      contactLabel = 'E-mail';
+    let clienteFone = '';
+    if (usuario && !this.isVazio(usuario.telefone)) {
+      clienteFone = usuario.telefone;
+    } else if (!this.isVazio(compra.telefone_cliente)) {
+      clienteFone = compra.telefone_cliente;
+    } else if (usuario && !this.isVazio(usuario.email)) {
+      clienteFone = usuario.email;
     }
 
-    parts.push(Buffer.from([0x1B, 0x61, 0x00]));
-    parts.push(Buffer.from([0x1B, 0x21, 0x08])); // Negrito
-    parts.push(Buffer.from('CLIENTE:\n', 'ascii'));
+    const temEndereco = !this.isVazio(compra.endereco_entrega);
+    const tipoPedido = !this.isVazio(compra.tipo_entrega)
+      ? String(compra.tipo_entrega).toUpperCase()
+      : (temEndereco ? 'DELIVERY' : 'RETIRADA / BALCAO');
 
-    // Nome do cliente em destaque proporcional ao papel e tamanho
-    let clienteFontCmd;
-    if (isGrande) {
-      clienteFontCmd = Buffer.from([0x1B, 0x21, 0x38]); // Duplo Altura + Duplo Largura + Negrito
-    } else if (isPequena) {
-      clienteFontCmd = Buffer.from([0x1B, 0x21, 0x08]); // Negrito
-    } else {
-      // media (padrão)
-      clienteFontCmd = is80mm
-        ? Buffer.from([0x1B, 0x21, 0x30]) // Dupla Altura + Largura em 80mm
-        : Buffer.from([0x1B, 0x21, 0x18]); // Dupla Altura + Negrito em 58mm (evita quebrar nomes longos)
+    pushLabelValue('CLIENTE:', clienteNome);
+    if (clienteFone) {
+      pushLabelValue('FONE:', clienteFone);
     }
-    parts.push(clienteFontCmd);
-    parts.push(Buffer.from('Nome: ' + this.removeAcentos(clienteNome) + '\n', 'ascii'));
-
-    parts.push(fontCmd);
-    if (clienteContato !== 'Nao informado') {
-      parts.push(Buffer.from(contactLabel + ': ' + this.removeAcentos(clienteContato) + '\n', 'ascii'));
+    pushLabelValue('TIPO:', tipoPedido);
+    if (temEndereco) {
+      pushLabelValue('END:', compra.endereco_entrega);
     }
-    parts.push(Buffer.from([0x1B, 0x21, 0x00]));
-    parts.push(Buffer.from(dsep + '\n', 'ascii'));
 
-    // --- ITENS ---
-    const itensHeaderCmd = isGrande
-      ? Buffer.from([0x1B, 0x21, 0x18])
-      : Buffer.from([0x1B, 0x21, 0x08]);
-    parts.push(itensHeaderCmd);
-    parts.push(Buffer.from('ITENS DO PEDIDO:\n', 'ascii'));
-    parts.push(Buffer.from([0x1B, 0x21, 0x00]));
-    parts.push(Buffer.from(sep + '\n', 'ascii'));
+    parts.push(normalMode);
+    pushLine(sep);
+
+    // --- ITENS DO PEDIDO (2 COLUNAS ALINHADAS) ---
+    parts.push(alignLeft);
+    parts.push(boldOn);
+    pushLine('ITENS:');
+    parts.push(boldOff);
 
     if (itens && itens.length > 0) {
       itens.forEach((item, idx) => {
+        const rawNome = item.produto_nome || (item.produtos ? item.produtos.produto : 'Produto');
+        const { cleanName, embedded } = this.extractEmbeddedAdicionais(rawNome);
+        const temAdicionaisEstruturados = Array.isArray(item.adicionais) && item.adicionais.length > 0;
         const nomeProduto = this.removeAcentos(
-          item.produto_nome || (item.produtos ? item.produtos.produto : 'Produto')
+          temAdicionaisEstruturados || embedded.length > 0 ? cleanName : rawNome
         );
         const qtd = item.quantidade || 1;
-        const precoUnit = Number(item.preco_unitario || 0).toFixed(2);
-        const subtotal = Number(item.subtotal || 0).toFixed(2);
+        const subtotalStr = this.formatBRL(item.subtotal || 0);
 
-        // Fonte para o Produto + Quantidade (grande destaque na comanda)
-        let itemFontCmd;
-        if (isGrande) {
-          itemFontCmd = is80mm
-            ? Buffer.from([0x1B, 0x21, 0x38]) // Dupla largura + dupla altura + negrito em 80mm
-            : Buffer.from([0x1B, 0x21, 0x18]); // Dupla altura + negrito em 58mm
-        } else if (isPequena) {
-          itemFontCmd = Buffer.from([0x1B, 0x21, 0x08]); // Negrito Font A
-        } else {
-          // media (padrão)
-          itemFontCmd = Buffer.from([0x1B, 0x21, 0x18]); // Dupla altura + negrito (fácil leitura na cozinha)
+        // Linha principal do item: "1x Pizza Grande - 08 Fatias          R$ 50,00"
+        const itemLines = this.formatTwoColumns(`${qtd}x ${nomeProduto}`, subtotalStr, cols);
+        parts.push(isGrande ? Buffer.from([0x1B, 0x21, 0x18]) : bodyFont);
+        parts.push(boldOn);
+        for (const l of itemLines) pushLine(l);
+        parts.push(boldOff);
+
+        // Adicionais limpos e indentados (sem duplicar!)
+        parts.push(bodyFont);
+        if (temAdicionaisEstruturados) {
+          item.adicionais.forEach(ad => {
+            const nomeAd = this.removeAcentos(ad.nome || 'Adicional');
+            const qtdAd = ad.quantidade || 1;
+            const precoAd = Number(ad.preco || 0) > 0 ? ` (+${this.formatBRL(ad.preco)})` : '';
+            const adLines = this.wrapText(`+ ${qtdAd}x ${nomeAd}${precoAd}`, cols - 3);
+            adLines.forEach(l => pushLine('   ' + l));
+          });
+        } else if (embedded.length > 0) {
+          embedded.forEach(adText => {
+            const adLines = this.wrapText(`+ ${adText}`, cols - 3);
+            adLines.forEach(l => pushLine('   ' + l));
+          });
         }
 
-        parts.push(itemFontCmd);
-        parts.push(Buffer.from((idx + 1) + '. ' + qtd + 'x ' + nomeProduto + '\n', 'ascii'));
-
-        // Detalhe de preço (usa fonte do corpo configurada)
-        parts.push(fontCmd);
-        parts.push(Buffer.from('   ' + qtd + ' x R$' + precoUnit + ' = R$' + subtotal + '\n', 'ascii'));
-
-        // Adicionais do item
-        if (item.adicionais && item.adicionais.length > 0) {
-          let adicionalFontCmd = fontCmd;
-          if (isGrande) {
-            adicionalFontCmd = Buffer.from([0x1B, 0x21, 0x18]); // Dupla altura nos adicionais em fonte grande
-          }
-          parts.push(adicionalFontCmd);
-          item.adicionais.forEach(ad => {
-            const nomeAdicional = this.removeAcentos(ad.nome || 'Adicional');
-            const precoAd = Number(ad.preco || 0) > 0
-              ? ' (+R$ ' + Number(ad.preco).toFixed(2) + ')'
-              : '';
-            parts.push(Buffer.from('   [+] ' + (ad.quantidade || 1) + 'x ' + nomeAdicional + precoAd + '\n', 'ascii'));
-          });
+        // Espaço sutil entre itens quando houver múltiplos
+        if (idx < itens.length - 1 && (temAdicionaisEstruturados || embedded.length > 0)) {
+          pushLine('');
         }
       });
     } else {
-      parts.push(fontCmd);
-      parts.push(Buffer.from('Nenhum item informado.\n', 'ascii'));
-    }
-
-    parts.push(Buffer.from([0x1B, 0x21, 0x00]));
-    parts.push(Buffer.from(sep + '\n', 'ascii'));
-
-    // --- TOTAIS ---
-    parts.push(Buffer.from([0x1B, 0x21, 0x08]));
-    if (!this.isVazio(compra.valor_total)) {
-      parts.push(Buffer.from([0x1B, 0x21, 0x38])); // Grande + Negrito
-      parts.push(Buffer.from('TOTAL: R$ ' + Number(compra.valor_total).toFixed(2) + '\n', 'ascii'));
-    }
-    parts.push(fontCmd);
-
-    if (!this.isVazio(compra.taxa_entrega) && Number(compra.taxa_entrega) > 0) {
-      parts.push(Buffer.from('Taxa Entrega: R$ ' + Number(compra.taxa_entrega).toFixed(2) + '\n', 'ascii'));
-    }
-    if (!this.isVazio(compra.forma_pagamento)) {
-      parts.push(Buffer.from('Pgto: ' + this.removeAcentos(compra.forma_pagamento) + '\n', 'ascii'));
-    }
-    if (!this.isVazio(compra.troco_para) && Number(compra.troco_para) > 0) {
-      parts.push(Buffer.from('Troco p/: R$ ' + Number(compra.troco_para).toFixed(2) + '\n', 'ascii'));
-    }
-
-    // --- ENDEREÇO ---
-    if (!this.isVazio(compra.endereco_entrega)) {
-      parts.push(Buffer.from([0x1B, 0x21, 0x00]));
-      parts.push(Buffer.from(sep + '\n', 'ascii'));
-      parts.push(Buffer.from([0x1B, 0x21, 0x08]));
-      parts.push(Buffer.from('ENTREGA:\n', 'ascii'));
-
-      let entregaFontCmd = fontCmd;
-      if (isGrande || !isPequena) {
-        entregaFontCmd = Buffer.from([0x1B, 0x21, 0x18]); // Dupla Altura + Negrito para entrega fácil de ler
-      }
-      parts.push(entregaFontCmd);
-      parts.push(Buffer.from(this.removeAcentos(compra.endereco_entrega) + '\n', 'ascii'));
+      parts.push(bodyFont);
+      pushLine('Nenhum item informado.');
     }
 
     // --- OBSERVAÇÕES ---
     if (!this.isVazio(compra.observacoes)) {
-      parts.push(Buffer.from([0x1B, 0x21, 0x00]));
-      parts.push(Buffer.from(sep + '\n', 'ascii'));
-      parts.push(Buffer.from([0x1B, 0x21, 0x08]));
-      parts.push(Buffer.from('OBS:\n', 'ascii'));
+      pushLine('');
+      parts.push(bodyFont);
+      pushLabelValue('OBS:', compra.observacoes);
+    }
 
-      let obsFontCmd = fontCmd;
-      if (isGrande || !isPequena) {
-        obsFontCmd = Buffer.from([0x1B, 0x21, 0x18]); // Dupla Altura + Negrito para não perder observações importantes
+    parts.push(normalMode);
+    pushLine(sep);
+
+    // --- RESUMO FINANCEIRO (2 COLUNAS ALINHADAS À DIREITA) ---
+    parts.push(alignLeft);
+    parts.push(normalMode);
+
+    if (!this.isVazio(compra.taxa_entrega) && Number(compra.taxa_entrega) > 0) {
+      parts.push(boldOn);
+      for (const l of this.formatTwoColumns('TAXA ENTREGA:', this.formatBRL(compra.taxa_entrega), cols)) {
+        pushLine(l);
       }
-      parts.push(obsFontCmd);
-      parts.push(Buffer.from(this.removeAcentos(compra.observacoes) + '\n', 'ascii'));
+      parts.push(boldOff);
+    }
+
+    if (!this.isVazio(compra.valor_total)) {
+      // TOTAL em destaque (negrito + dupla altura em 58/80mm)
+      parts.push(isPequena ? Buffer.from([0x1B, 0x21, 0x08]) : Buffer.from([0x1B, 0x21, 0x18]));
+      for (const l of this.formatTwoColumns('TOTAL:', this.formatBRL(compra.valor_total), cols)) {
+        pushLine(l);
+      }
+      parts.push(normalMode);
+    }
+
+    if (!this.isVazio(compra.forma_pagamento)) {
+      for (const l of this.formatTwoColumns('PAGAMENTO:', compra.forma_pagamento, cols)) {
+        pushLine(l);
+      }
+    }
+
+    if (!this.isVazio(compra.troco_para) && Number(compra.troco_para) > 0) {
+      for (const l of this.formatTwoColumns('TROCO PARA:', this.formatBRL(compra.troco_para), cols)) {
+        pushLine(l);
+      }
     }
 
     // --- SEGUNDA VIA RODAPÉ ---
     if (isSegundaVia) {
-      parts.push(Buffer.from([0x1B, 0x61, 0x01]));
-      parts.push(Buffer.from([0x1B, 0x21, 0x08]));
-      parts.push(Buffer.from('*** SEGUNDA VIA ***\n', 'ascii'));
-      parts.push(Buffer.from([0x1B, 0x21, 0x00]));
+      parts.push(alignCenter);
+      parts.push(boldOn);
+      pushLine('');
+      pushLine('*** SEGUNDA VIA ***');
+      parts.push(boldOff);
     }
 
-    parts.push(Buffer.from([0x1B, 0x21, 0x00]));
-    parts.push(Buffer.from(dsep + '\n', 'ascii'));
+    parts.push(normalMode);
+    pushLine(sep);
 
     // Linhas extras para corte
     const extraLines = parseInt(this.config.extraLines, 10) || 3;

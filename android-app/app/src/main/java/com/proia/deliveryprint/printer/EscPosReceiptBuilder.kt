@@ -11,9 +11,15 @@ import java.util.Locale
 import java.util.TimeZone
 
 /**
- * Gerador ESC/POS 100% fiel ao ProIA Delivery Print Desktop v2.0.2
+ * Gerador ESC/POS Premium (idêntico ao Desktop e à Comanda Operacional do ProIA Gestão)
+ * - Letter-spacing compacto (ESC SP 0)
+ * - Word-wrap inteligente (sem cortar palavras no meio)
+ * - Alinhamento em 2 colunas (itens + preços e resumo financeiro à direita)
+ * - Sem duplicação de adicionais
  */
 class EscPosReceiptBuilder(private val config: PrinterConfig) {
+
+    private fun getColumns(): Int = if (config.paperWidth == "58") 32 else 48
 
     private fun isVazio(value: Any?): Boolean {
         if (value == null || value === JSONObject.NULL) return true
@@ -38,44 +44,12 @@ class EscPosReceiptBuilder(private val config: PrinterConfig) {
             .replace(Regex("[^\\x20-\\x7E\\n]"), "")
     }
 
-    private fun getFontCommand(): ByteArray {
-        return when (config.fontSize) {
-            "pequena" -> byteArrayOf(0x1B, 0x21, 0x00)
-            "grande" -> byteArrayOf(0x1B, 0x21, 0x18)
-            else -> byteArrayOf(0x1B, 0x21, 0x08) // media (padrão)
-        }
+    private fun formatBRL(value: Double): String {
+        return "R$ " + String.format(Locale.US, "%.2f", value).replace('.', ',')
     }
 
-    private fun getSeparator(): String {
-        return if (config.paperWidth == "58") {
-            "--------------------------------"
-        } else {
-            "================================================"
-        }
-    }
-
-    private fun getDoubleSeparator(): String {
-        return if (config.paperWidth == "58") {
-            "================================"
-        } else {
-            "================================================"
-        }
-    }
-
-    private fun ByteArrayOutputStream.writeCmd(vararg bytes: Int) {
-        for (b in bytes) write(b)
-    }
-
-    private fun ByteArrayOutputStream.writeAscii(text: String) {
-        write(text.toByteArray(Charsets.US_ASCII))
-    }
-
-    private fun formatCurrency(value: Double): String {
-        return String.format(Locale.US, "%.2f", value)
-    }
-
-    private fun formatDateBr(isoString: String?): String {
-        val outputFormat = SimpleDateFormat("dd/MM/yyyy, HH:mm:ss", Locale("pt", "BR"))
+    private fun formatDataComanda(isoString: String?): String {
+        val outputFormat = SimpleDateFormat("dd/MM/yyyy 'as' HH:mm", Locale("pt", "BR"))
         if (isoString.isNullOrBlank() || isVazio(isoString)) {
             return outputFormat.format(Date())
         }
@@ -101,6 +75,96 @@ class EscPosReceiptBuilder(private val config: PrinterConfig) {
         return outputFormat.format(Date())
     }
 
+    private fun wrapText(text: String, maxWidth: Int): List<String> {
+        val clean = removeAcentos(text).replace(Regex("\\s+"), " ").trim()
+        if (clean.isEmpty()) return emptyList()
+        val words = clean.split(" ")
+        val lines = mutableListOf<String>()
+        var current = ""
+
+        for (word in words) {
+            if (current.isEmpty()) {
+                if (word.length <= maxWidth) {
+                    current = word
+                } else {
+                    var rem = word
+                    while (rem.length > maxWidth) {
+                        lines.add(rem.substring(0, maxWidth))
+                        rem = rem.substring(maxWidth)
+                    }
+                    current = rem
+                }
+            } else if (current.length + 1 + word.length <= maxWidth) {
+                current += " $word"
+            } else {
+                lines.add(current)
+                current = word
+            }
+        }
+        if (current.isNotEmpty()) lines.add(current)
+        return lines
+    }
+
+    private fun formatTwoColumns(leftText: String, rightText: String, width: Int): List<String> {
+        val left = removeAcentos(leftText).replace(Regex("\\s+"), " ").trim()
+        val right = removeAcentos(rightText).trim()
+        val minGap = 2
+        val maxFirstLeft = (width - right.length - minGap).coerceAtLeast(8)
+        val wrappedLeft = wrapText(left, maxFirstLeft)
+        if (wrappedLeft.isEmpty()) {
+            return listOf(right.padStart(width, ' '))
+        }
+        val first = wrappedLeft.first()
+        val spaces = (width - first.length - right.length).coerceAtLeast(1)
+        val result = mutableListOf(first + " ".repeat(spaces) + right)
+        for (i in 1 until wrappedLeft.size) {
+            result.add(wrappedLeft[i])
+        }
+        return result
+    }
+
+    private fun extractEmbeddedAdicionais(nomeProduto: String): Pair<String, List<String>> {
+        val regex = Regex("^(.*?)\\s*\\[Adicionais:\\s*(.+?)\\]\\s*$", RegexOption.IGNORE_CASE)
+        val match = regex.find(nomeProduto.trim()) ?: return Pair(nomeProduto.trim(), emptyList())
+        val cleanName = match.groupValues[1].trim()
+        val embedded = match.groupValues[2]
+            .split(",")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        return Pair(cleanName, embedded)
+    }
+
+    private fun getFontCommand(): ByteArray {
+        return when (config.fontSize) {
+            "pequena" -> byteArrayOf(0x1B, 0x21, 0x01) // Font B compacta
+            "grande" -> byteArrayOf(0x1B, 0x21, 0x08)  // Font A Negrito
+            else -> byteArrayOf(0x1B, 0x21, 0x00)      // Font A Normal limpa
+        }
+    }
+
+    private fun ByteArrayOutputStream.writeCmd(vararg bytes: Int) {
+        for (b in bytes) write(b)
+    }
+
+    private fun ByteArrayOutputStream.writeLine(text: String) {
+        write((text + "\n").toByteArray(Charsets.US_ASCII))
+    }
+
+    private fun ByteArrayOutputStream.writeLabelValue(label: String, value: String, cols: Int) {
+        val fullText = "$label ${removeAcentos(value)}"
+        val lines = wrapText(fullText, cols)
+        lines.forEachIndexed { idx, line ->
+            if (idx == 0 && line.startsWith(label)) {
+                writeCmd(0x1B, 0x45, 0x01) // Bold ON
+                write(label.toByteArray(Charsets.US_ASCII))
+                writeCmd(0x1B, 0x45, 0x00) // Bold OFF
+                writeLine(line.substring(label.length))
+            } else {
+                writeLine(line)
+            }
+        }
+    }
+
     fun buildReceipt(
         compra: JSONObject,
         itens: JSONArray,
@@ -108,109 +172,93 @@ class EscPosReceiptBuilder(private val config: PrinterConfig) {
         isSegundaVia: Boolean = false
     ): ByteArray {
         val out = ByteArrayOutputStream()
-        val sep = getSeparator()
-        val dsep = getDoubleSeparator()
-        val fontCmd = getFontCommand()
+        val cols = getColumns()
+        val sep = "-".repeat(cols)
+        val bodyFont = getFontCommand()
         val isGrande = config.fontSize == "grande"
         val isPequena = config.fontSize == "pequena"
-        val is80mm = config.paperWidth == "80"
 
-        // Reset impressora + Code Page PC437
+        // Reset + PC437 + letter-spacing 0 (mais compacto) + line-spacing 28
         out.writeCmd(0x1B, 0x40)
         out.writeCmd(0x1B, 0x74, 0x00)
+        out.writeCmd(0x1B, 0x20, 0x00)
+        out.writeCmd(0x1B, 0x33, 28)
 
         // --- SEGUNDA VIA CABEÇALHO ---
         if (isSegundaVia) {
             out.writeCmd(0x1B, 0x61, 0x01) // Centralizar
-            out.writeCmd(0x1B, 0x21, 0x30) // Negrito + Duplo
-            out.writeAscii("*** SEGUNDA VIA ***\n")
+            out.writeCmd(0x1B, 0x21, 0x08) // Negrito
+            out.writeLine("*** SEGUNDA VIA ***")
             out.writeCmd(0x1B, 0x21, 0x00)
-            out.writeAscii("$dsep\n")
+            out.writeLine(sep)
         }
 
-        // --- CABEÇALHO: Nome da Loja ---
+        // --- CABEÇALHO PREMIUM CENTRALIZADO ---
         out.writeCmd(0x1B, 0x61, 0x01) // Centralizar
-        if (!isVazio(config.nomeLoja)) {
-            out.writeCmd(0x1B, 0x21, 0x30)
-            out.writeAscii("${removeAcentos(config.nomeLoja)}\n")
-            out.writeCmd(0x1B, 0x21, 0x00)
+        val nomeLoja = if (!isVazio(config.nomeLoja)) {
+            removeAcentos(config.nomeLoja).uppercase(Locale.ROOT)
+        } else {
+            "PROIA DELIVERY"
+        }
+
+        if (nomeLoja.length <= cols / 2) {
+            out.writeCmd(0x1B, 0x21, 0x38) // Dupla altura + dupla largura + negrito
+            out.writeLine(nomeLoja)
+        } else {
+            out.writeCmd(0x1B, 0x21, 0x18) // Dupla altura + negrito
+            for (l in wrapText(nomeLoja, cols)) out.writeLine(l)
         }
 
         out.writeCmd(0x1B, 0x21, 0x00)
-        out.writeAscii("$dsep\n")
-
-        // Título NOVO PEDIDO
-        out.writeCmd(0x1B, 0x21, 0x30)
-        out.writeAscii("NOVO PEDIDO\n")
-        out.writeCmd(0x1B, 0x21, 0x00)
-
         val pedidoId = compra.opt("id")?.toString() ?: ""
-        out.writeAscii("#$pedidoId\n")
-        out.writeAscii("$dsep\n")
+        out.writeCmd(0x1B, 0x45, 0x01)
+        out.writeLine("COMANDA OPERACIONAL #$pedidoId")
+        out.writeCmd(0x1B, 0x45, 0x00)
+        out.writeLine(formatDataComanda(compra.optString("created_at", "")))
+        out.writeLine(sep)
 
-        // Alinhar esquerda + fonte selecionada
-        out.writeCmd(0x1B, 0x61, 0x00)
-        out.write(fontCmd)
+        // --- DADOS DO CLIENTE E ENTREGA ---
+        out.writeCmd(0x1B, 0x61, 0x00) // Esquerda
+        out.write(bodyFont)
 
-        // --- DATA ---
-        val dataConvertida = formatDateBr(compra.optString("created_at", ""))
-        out.writeAscii("Data: $dataConvertida\n")
-        out.writeCmd(0x1B, 0x21, 0x00)
-        out.writeAscii("$dsep\n")
-
-        // --- CLIENTE ---
         val clienteNome = when {
             usuario != null && !isVazio(usuario.optString("nome")) -> usuario.optString("nome")
             !isVazio(compra.optString("nome_cliente")) -> compra.optString("nome_cliente")
             else -> "Cliente"
         }
 
-        var contactLabel = "Contato"
-        var clienteContato = "Nao informado"
-        when {
-            usuario != null && !isVazio(usuario.optString("telefone")) -> {
-                clienteContato = usuario.optString("telefone")
-                contactLabel = "Tel"
-            }
-            !isVazio(compra.optString("telefone_cliente")) -> {
-                clienteContato = compra.optString("telefone_cliente")
-                contactLabel = "Tel"
-            }
-            usuario != null && !isVazio(usuario.optString("email")) -> {
-                clienteContato = usuario.optString("email")
-                contactLabel = "E-mail"
-            }
+        val clienteFone = when {
+            usuario != null && !isVazio(usuario.optString("telefone")) -> usuario.optString("telefone")
+            !isVazio(compra.optString("telefone_cliente")) -> compra.optString("telefone_cliente")
+            usuario != null && !isVazio(usuario.optString("email")) -> usuario.optString("email")
+            else -> ""
         }
 
+        val endereco = compra.optString("endereco_entrega", "")
+        val temEndereco = !isVazio(endereco)
+        val tipoPedido = when {
+            !isVazio(compra.optString("tipo_entrega")) -> compra.optString("tipo_entrega").uppercase(Locale.ROOT)
+            temEndereco -> "DELIVERY"
+            else -> "RETIRADA / BALCAO"
+        }
+
+        out.writeLabelValue("CLIENTE:", clienteNome, cols)
+        if (clienteFone.isNotEmpty()) {
+            out.writeLabelValue("FONE:", clienteFone, cols)
+        }
+        out.writeLabelValue("TIPO:", tipoPedido, cols)
+        if (temEndereco) {
+            out.writeLabelValue("END:", endereco, cols)
+        }
+
+        out.writeCmd(0x1B, 0x21, 0x00)
+        out.writeLine(sep)
+
+        // --- ITENS DO PEDIDO (2 COLUNAS ALINHADAS) ---
         out.writeCmd(0x1B, 0x61, 0x00)
-        out.writeCmd(0x1B, 0x21, 0x08) // Negrito
-        out.writeAscii("CLIENTE:\n")
-
-        val clienteFontCmd = when {
-            isGrande -> byteArrayOf(0x1B, 0x21, 0x38)
-            isPequena -> byteArrayOf(0x1B, 0x21, 0x08)
-            is80mm -> byteArrayOf(0x1B, 0x21, 0x30)
-            else -> byteArrayOf(0x1B, 0x21, 0x18)
-        }
-        out.write(clienteFontCmd)
-        out.writeAscii("Nome: ${removeAcentos(clienteNome)}\n")
-
-        out.write(fontCmd)
-        if (clienteContato != "Nao informado") {
-            out.writeAscii("$contactLabel: ${removeAcentos(clienteContato)}\n")
-        }
-        out.writeCmd(0x1B, 0x21, 0x00)
-        out.writeAscii("$dsep\n")
-
-        // --- ITENS ---
-        if (isGrande) {
-            out.writeCmd(0x1B, 0x21, 0x18)
-        } else {
-            out.writeCmd(0x1B, 0x21, 0x08)
-        }
-        out.writeAscii("ITENS DO PEDIDO:\n")
-        out.writeCmd(0x1B, 0x21, 0x00)
-        out.writeAscii("$sep\n")
+        out.writeCmd(0x1B, 0x45, 0x01)
+        out.writeLine("ITENS:")
+        out.writeCmd(0x1B, 0x45, 0x00)
 
         if (itens.length() > 0) {
             for (idx in 0 until itens.length()) {
@@ -221,102 +269,117 @@ class EscPosReceiptBuilder(private val config: PrinterConfig) {
                     produtoObj != null && !isVazio(produtoObj.optString("produto")) -> produtoObj.optString("produto")
                     else -> "Produto"
                 }
-                val nomeProduto = removeAcentos(rawNome)
-                val qtd = item.optInt("quantidade", 1).coerceAtLeast(1)
-                val precoUnit = formatCurrency(item.optDouble("preco_unitario", 0.0))
-                val subtotal = formatCurrency(item.optDouble("subtotal", 0.0))
 
-                val itemFontCmd = when {
-                    isGrande -> if (is80mm) byteArrayOf(0x1B, 0x21, 0x38) else byteArrayOf(0x1B, 0x21, 0x18)
-                    isPequena -> byteArrayOf(0x1B, 0x21, 0x08)
-                    else -> byteArrayOf(0x1B, 0x21, 0x18)
-                }
-
-                out.write(itemFontCmd)
-                out.writeAscii("${idx + 1}. ${qtd}x $nomeProduto\n")
-
-                out.write(fontCmd)
-                out.writeAscii("   $qtd x R$$precoUnit = R$$subtotal\n")
-
+                val (cleanName, embedded) = extractEmbeddedAdicionais(rawNome)
                 val adicionais = item.optJSONArray("adicionais")
-                if (adicionais != null && adicionais.length() > 0) {
-                    val adicionalFontCmd = if (isGrande) byteArrayOf(0x1B, 0x21, 0x18) else fontCmd
-                    out.write(adicionalFontCmd)
+                val temAdicionaisEstruturados = adicionais != null && adicionais.length() > 0
+
+                val nomeProduto = removeAcentos(
+                    if (temAdicionaisEstruturados || embedded.isNotEmpty()) cleanName else rawNome
+                )
+                val qtd = item.optInt("quantidade", 1).coerceAtLeast(1)
+                val subtotalStr = formatBRL(item.optDouble("subtotal", 0.0))
+
+                val itemLines = formatTwoColumns("${qtd}x $nomeProduto", subtotalStr, cols)
+                if (isGrande) {
+                    out.writeCmd(0x1B, 0x21, 0x18)
+                } else {
+                    out.write(bodyFont)
+                }
+                out.writeCmd(0x1B, 0x45, 0x01)
+                for (l in itemLines) out.writeLine(l)
+                out.writeCmd(0x1B, 0x45, 0x00)
+
+                out.write(bodyFont)
+                if (temAdicionaisEstruturados && adicionais != null) {
                     for (a in 0 until adicionais.length()) {
                         val ad = adicionais.optJSONObject(a) ?: continue
                         val nomeAd = removeAcentos(ad.optString("nome", "Adicional"))
                         val qtdAd = ad.optInt("quantidade", 1).coerceAtLeast(1)
                         val precoAdVal = ad.optDouble("preco", 0.0)
-                        val precoAdStr = if (precoAdVal > 0.0) " (+R$ ${formatCurrency(precoAdVal)})" else ""
-                        out.writeAscii("   [+] ${qtdAd}x $nomeAd$precoAdStr\n")
+                        val precoAdStr = if (precoAdVal > 0.0) " (+${formatBRL(precoAdVal)})" else ""
+                        for (l in wrapText("+ ${qtdAd}x $nomeAd$precoAdStr", cols - 3)) {
+                            out.writeLine("   $l")
+                        }
                     }
+                } else if (embedded.isNotEmpty()) {
+                    for (adText in embedded) {
+                        for (l in wrapText("+ $adText", cols - 3)) {
+                            out.writeLine("   $l")
+                        }
+                    }
+                }
+
+                if (idx < itens.length() - 1 && (temAdicionaisEstruturados || embedded.isNotEmpty())) {
+                    out.writeLine("")
                 }
             }
         } else {
-            out.write(fontCmd)
-            out.writeAscii("Nenhum item informado.\n")
-        }
-
-        out.writeCmd(0x1B, 0x21, 0x00)
-        out.writeAscii("$sep\n")
-
-        // --- TOTAIS ---
-        out.writeCmd(0x1B, 0x21, 0x08)
-        if (!isVazio(compra.opt("valor_total"))) {
-            out.writeCmd(0x1B, 0x21, 0x38)
-            out.writeAscii("TOTAL: R$ ${formatCurrency(compra.optDouble("valor_total", 0.0))}\n")
-        }
-        out.write(fontCmd)
-
-        val taxaEntrega = compra.optDouble("taxa_entrega", 0.0)
-        if (!isVazio(compra.opt("taxa_entrega")) && taxaEntrega > 0.0) {
-            out.writeAscii("Taxa Entrega: R$ ${formatCurrency(taxaEntrega)}\n")
-        }
-
-        val formaPgto = compra.optString("forma_pagamento", "")
-        if (!isVazio(formaPgto)) {
-            out.writeAscii("Pgto: ${removeAcentos(formaPgto)}\n")
-        }
-
-        val trocoPara = compra.optDouble("troco_para", 0.0)
-        if (!isVazio(compra.opt("troco_para")) && trocoPara > 0.0) {
-            out.writeAscii("Troco p/: R$ ${formatCurrency(trocoPara)}\n")
-        }
-
-        // --- ENDEREÇO ---
-        val endereco = compra.optString("endereco_entrega", "")
-        if (!isVazio(endereco)) {
-            out.writeCmd(0x1B, 0x21, 0x00)
-            out.writeAscii("$sep\n")
-            out.writeCmd(0x1B, 0x21, 0x08)
-            out.writeAscii("ENTREGA:\n")
-            val entregaFontCmd = if (isGrande || !isPequena) byteArrayOf(0x1B, 0x21, 0x18) else fontCmd
-            out.write(entregaFontCmd)
-            out.writeAscii("${removeAcentos(endereco)}\n")
+            out.write(bodyFont)
+            out.writeLine("Nenhum item informado.")
         }
 
         // --- OBSERVAÇÕES ---
         val obs = compra.optString("observacoes", "")
         if (!isVazio(obs)) {
+            out.writeLine("")
+            out.write(bodyFont)
+            out.writeLabelValue("OBS:", obs, cols)
+        }
+
+        out.writeCmd(0x1B, 0x21, 0x00)
+        out.writeLine(sep)
+
+        // --- RESUMO FINANCEIRO (2 COLUNAS ALINHADAS À DIREITA) ---
+        out.writeCmd(0x1B, 0x61, 0x00)
+        out.writeCmd(0x1B, 0x21, 0x00)
+
+        val taxaEntrega = compra.optDouble("taxa_entrega", 0.0)
+        if (!isVazio(compra.opt("taxa_entrega")) && taxaEntrega > 0.0) {
+            out.writeCmd(0x1B, 0x45, 0x01)
+            for (l in formatTwoColumns("TAXA ENTREGA:", formatBRL(taxaEntrega), cols)) {
+                out.writeLine(l)
+            }
+            out.writeCmd(0x1B, 0x45, 0x00)
+        }
+
+        if (!isVazio(compra.opt("valor_total"))) {
+            if (isPequena) {
+                out.writeCmd(0x1B, 0x21, 0x08)
+            } else {
+                out.writeCmd(0x1B, 0x21, 0x18)
+            }
+            for (l in formatTwoColumns("TOTAL:", formatBRL(compra.optDouble("valor_total", 0.0)), cols)) {
+                out.writeLine(l)
+            }
             out.writeCmd(0x1B, 0x21, 0x00)
-            out.writeAscii("$sep\n")
-            out.writeCmd(0x1B, 0x21, 0x08)
-            out.writeAscii("OBS:\n")
-            val obsFontCmd = if (isGrande || !isPequena) byteArrayOf(0x1B, 0x21, 0x18) else fontCmd
-            out.write(obsFontCmd)
-            out.writeAscii("${removeAcentos(obs)}\n")
+        }
+
+        val formaPgto = compra.optString("forma_pagamento", "")
+        if (!isVazio(formaPgto)) {
+            for (l in formatTwoColumns("PAGAMENTO:", formaPgto, cols)) {
+                out.writeLine(l)
+            }
+        }
+
+        val trocoPara = compra.optDouble("troco_para", 0.0)
+        if (!isVazio(compra.opt("troco_para")) && trocoPara > 0.0) {
+            for (l in formatTwoColumns("TROCO PARA:", formatBRL(trocoPara), cols)) {
+                out.writeLine(l)
+            }
         }
 
         // --- SEGUNDA VIA RODAPÉ ---
         if (isSegundaVia) {
             out.writeCmd(0x1B, 0x61, 0x01)
-            out.writeCmd(0x1B, 0x21, 0x08)
-            out.writeAscii("*** SEGUNDA VIA ***\n")
-            out.writeCmd(0x1B, 0x21, 0x00)
+            out.writeCmd(0x1B, 0x45, 0x01)
+            out.writeLine("")
+            out.writeLine("*** SEGUNDA VIA ***")
+            out.writeCmd(0x1B, 0x45, 0x00)
         }
 
         out.writeCmd(0x1B, 0x21, 0x00)
-        out.writeAscii("$dsep\n")
+        out.writeLine(sep)
 
         // Linhas extras para corte
         val extraLines = config.extraLines.coerceIn(0, 10)
@@ -334,37 +397,42 @@ class EscPosReceiptBuilder(private val config: PrinterConfig) {
             put("nome_cliente", "Cliente Demonstracao")
             put("telefone_cliente", "(11) 99999-8888")
             put("created_at", "")
-            put("valor_total", 99.90)
-            put("taxa_entrega", 5.00)
-            put("forma_pagamento", "Cartao de Credito")
-            put("endereco_entrega", "Av. Principal, 100 - Apto 22")
+            put("valor_total", 88.00)
+            put("taxa_entrega", 8.00)
+            put("forma_pagamento", "PIX na Entrega")
+            put("endereco_entrega", "Av. Principal, 100 - Centro, Cidade - BA")
             put("observacoes", "Sem cebola / caprichar no molho especial")
         }
 
         val fakeItens = JSONArray().apply {
             put(JSONObject().apply {
-                put("produto_nome", "X-Burguer Especial")
-                put("quantidade", 2)
-                put("preco_unitario", 29.95)
-                put("subtotal", 59.90)
+                put("produto_nome", "Pizza Grande - 08 Fatias")
+                put("quantidade", 1)
+                put("preco_unitario", 45.00)
+                put("subtotal", 50.00)
                 put("adicionais", JSONArray().apply {
                     put(JSONObject().apply {
-                        put("nome", "Bacon Extra")
+                        put("nome", "Borda Catupiry")
                         put("quantidade", 1)
-                        put("preco", 4.50)
+                        put("preco", 5.00)
                     })
                     put(JSONObject().apply {
-                        put("nome", "Queijo Cheddar")
+                        put("nome", "Pizza Calabresa")
                         put("quantidade", 1)
-                        put("preco", 3.50)
+                        put("preco", 0.0)
+                    })
+                    put(JSONObject().apply {
+                        put("nome", "Pizza Frango")
+                        put("quantidade", 1)
+                        put("preco", 0.0)
                     })
                 })
             })
             put(JSONObject().apply {
-                put("produto_nome", "Refrigerante Lata 350ml")
-                put("quantidade", 1)
-                put("preco_unitario", 8.00)
-                put("subtotal", 8.00)
+                put("produto_nome", "Refrigerante de 2L")
+                put("quantidade", 2)
+                put("preco_unitario", 15.00)
+                put("subtotal", 30.00)
                 put("adicionais", JSONArray())
             })
         }
