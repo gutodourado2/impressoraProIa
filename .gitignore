@@ -3,4 +3,15 @@ dist/
 .env
 .DS_Store
 *.log
+android-app/.gradle/
+android-app/local.properties
+android-app/build/
+android-app/app/build/
+gestao-desktop/dist/
+gestao-desktop/node_modules/
+gestao-android/.gradle/
+gestao-android/local.properties
+gestao-android/build/
+gestao-android/app/build/
+
 

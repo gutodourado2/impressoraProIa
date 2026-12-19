@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Classe 7 = USB Printer (Elgin, Epson, Bematech, Daruma, Tanca, POS-58/80, etc.) -->
+    <usb-device class="7" />
+    <!-- Classe 255 = Vendor Specific (algumas impressoras térmicas chinesas / seriais USB) -->
+    <usb-device class="255" />
+</resources>

@@ -1,0 +1,60 @@
+{
+  "name": "proia-gestao",
+  "productName": "ProIA Gestão",
+  "version": "1.0.0",
+  "description": "ProIA Gestão - Painel Executivo e PDV Multi-Empresas (Atualização Automática)",
+  "author": "ProIA Tecnologia",
+  "main": "main.js",
+  "scripts": {
+    "start": "../node_modules/.bin/electron .",
+    "build:win": "../node_modules/.bin/electron-builder --win --x64",
+    "build:mac-arm": "../node_modules/.bin/electron-builder --mac --arm64",
+    "build:mac-intel": "../node_modules/.bin/electron-builder --mac --x64",
+    "build:all": "../node_modules/.bin/electron-builder --win --x64 --mac --arm64 --x64"
+  },
+  "devDependencies": {
+    "electron": "28.3.3"
+  },
+  "build": {
+    "electronVersion": "28.3.3",
+    "appId": "com.proia.gestao",
+    "productName": "ProIA Gestão",
+    "publish": null,
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "offline.html",
+      "assets/**/*"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ],
+      "icon": "assets/icon.png",
+      "artifactName": "ProIA-Gestao-Setup-${version}.exe"
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": ["arm64", "x64"]
+        }
+      ],
+      "icon": "assets/icon.png",
+      "category": "public.app-category.business",
+      "artifactName": "ProIA-Gestao-${version}-${arch}.dmg"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "ProIA Gestão"
+    }
+  }
+}
