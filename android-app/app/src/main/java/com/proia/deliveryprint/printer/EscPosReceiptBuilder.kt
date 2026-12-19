@@ -12,10 +12,9 @@ import java.util.TimeZone
 
 /**
  * Gerador ESC/POS Premium (idêntico ao Desktop e à Comanda Operacional do ProIA Gestão)
- * - Letter-spacing compacto (ESC SP 0)
- * - Word-wrap inteligente (sem cortar palavras no meio)
- * - Alinhamento em 2 colunas (itens + preços e resumo financeiro à direita)
- * - Sem duplicação de adicionais
+ * - 3 tamanhos reais (pequena / media / grande)
+ * - Entrelinha respirada (nunca gruda linhas)
+ * - Word-wrap inteligente + alinhamento em 2 colunas + sem duplicação de adicionais
  */
 class EscPosReceiptBuilder(private val config: PrinterConfig) {
 
@@ -134,14 +133,6 @@ class EscPosReceiptBuilder(private val config: PrinterConfig) {
         return Pair(cleanName, embedded)
     }
 
-    private fun getFontCommand(): ByteArray {
-        return when (config.fontSize) {
-            "pequena" -> byteArrayOf(0x1B, 0x21, 0x01) // Font B compacta
-            "grande" -> byteArrayOf(0x1B, 0x21, 0x08)  // Font A Negrito
-            else -> byteArrayOf(0x1B, 0x21, 0x00)      // Font A Normal limpa
-        }
-    }
-
     private fun ByteArrayOutputStream.writeCmd(vararg bytes: Int) {
         for (b in bytes) write(b)
     }
@@ -150,16 +141,23 @@ class EscPosReceiptBuilder(private val config: PrinterConfig) {
         write((text + "\n").toByteArray(Charsets.US_ASCII))
     }
 
-    private fun ByteArrayOutputStream.writeLabelValue(label: String, value: String, cols: Int) {
+    private fun ByteArrayOutputStream.writeLabelValue(
+        label: String,
+        value: String,
+        cols: Int,
+        bodyBold: ByteArray,
+        bodyNormal: ByteArray
+    ) {
         val fullText = "$label ${removeAcentos(value)}"
         val lines = wrapText(fullText, cols)
         lines.forEachIndexed { idx, line ->
             if (idx == 0 && line.startsWith(label)) {
-                writeCmd(0x1B, 0x45, 0x01) // Bold ON
+                write(bodyBold)
                 write(label.toByteArray(Charsets.US_ASCII))
-                writeCmd(0x1B, 0x45, 0x00) // Bold OFF
+                write(bodyNormal)
                 writeLine(line.substring(label.length))
             } else {
+                write(bodyNormal)
                 writeLine(line)
             }
         }
@@ -174,33 +172,61 @@ class EscPosReceiptBuilder(private val config: PrinterConfig) {
         val out = ByteArrayOutputStream()
         val cols = getColumns()
         val sep = "-".repeat(cols)
-        val bodyFont = getFontCommand()
         val isGrande = config.fontSize == "grande"
         val isPequena = config.fontSize == "pequena"
+        val isMedia = !isGrande && !isPequena
 
-        // Reset + PC437 + letter-spacing 0 (mais compacto) + line-spacing 28
+        // 3 tamanhos reais calibrados + entrelinha respirada (nunca gruda!)
+        val bodyNormal = if (isGrande) byteArrayOf(0x1B, 0x21, 0x10) else byteArrayOf(0x1B, 0x21, 0x00)
+        val bodyBold = if (isGrande) byteArrayOf(0x1B, 0x21, 0x18) else byteArrayOf(0x1B, 0x21, 0x08)
+        val itemTitleFont = if (isPequena) byteArrayOf(0x1B, 0x21, 0x08) else byteArrayOf(0x1B, 0x21, 0x18)
+        val normal1x1 = byteArrayOf(0x1B, 0x21, 0x00)
+        val bold1x1 = byteArrayOf(0x1B, 0x21, 0x08)
+
+        val lineSpaceBody = when {
+            isGrande -> byteArrayOf(0x1B, 0x33, 62) // 48 dots altura + 14 dots respiro
+            isMedia -> byteArrayOf(0x1B, 0x33, 42)  // 24 dots altura + 18 dots respiro
+            else -> byteArrayOf(0x1B, 0x33, 36)     // 24 dots altura + 12 dots respiro
+        }
+        val lineSpaceTall = byteArrayOf(0x1B, 0x33, 62)
+        val lineSpaceSep = byteArrayOf(0x1B, 0x33, 34)
+
+        fun feedSmall() = out.writeCmd(0x1B, 0x4A, 12)
+        fun writeSeparator() {
+            feedSmall()
+            out.writeCmd(0x1B, 0x61, 0x00)
+            out.write(lineSpaceSep)
+            out.write(normal1x1)
+            out.writeLine(sep)
+            out.write(lineSpaceBody)
+            feedSmall()
+        }
+
+        // Reset + PC437 + letter-spacing 0 + entrelinha respirada
         out.writeCmd(0x1B, 0x40)
         out.writeCmd(0x1B, 0x74, 0x00)
         out.writeCmd(0x1B, 0x20, 0x00)
-        out.writeCmd(0x1B, 0x33, 28)
+        out.write(lineSpaceBody)
 
         // --- SEGUNDA VIA CABEÇALHO ---
         if (isSegundaVia) {
-            out.writeCmd(0x1B, 0x61, 0x01) // Centralizar
-            out.writeCmd(0x1B, 0x21, 0x08) // Negrito
+            out.writeCmd(0x1B, 0x61, 0x01)
+            out.write(lineSpaceSep)
+            out.write(bold1x1)
             out.writeLine("*** SEGUNDA VIA ***")
-            out.writeCmd(0x1B, 0x21, 0x00)
-            out.writeLine(sep)
+            out.write(normal1x1)
+            feedSmall()
         }
 
         // --- CABEÇALHO PREMIUM CENTRALIZADO ---
-        out.writeCmd(0x1B, 0x61, 0x01) // Centralizar
+        out.writeCmd(0x1B, 0x61, 0x01)
         val nomeLoja = if (!isVazio(config.nomeLoja)) {
             removeAcentos(config.nomeLoja).uppercase(Locale.ROOT)
         } else {
             "PROIA DELIVERY"
         }
 
+        out.write(lineSpaceTall)
         if (nomeLoja.length <= cols / 2) {
             out.writeCmd(0x1B, 0x21, 0x38) // Dupla altura + dupla largura + negrito
             out.writeLine(nomeLoja)
@@ -209,17 +235,17 @@ class EscPosReceiptBuilder(private val config: PrinterConfig) {
             for (l in wrapText(nomeLoja, cols)) out.writeLine(l)
         }
 
-        out.writeCmd(0x1B, 0x21, 0x00)
+        out.write(lineSpaceBody)
         val pedidoId = compra.opt("id")?.toString() ?: ""
-        out.writeCmd(0x1B, 0x45, 0x01)
+        out.write(bodyBold)
         out.writeLine("COMANDA OPERACIONAL #$pedidoId")
-        out.writeCmd(0x1B, 0x45, 0x00)
+        out.write(bodyNormal)
         out.writeLine(formatDataComanda(compra.optString("created_at", "")))
-        out.writeLine(sep)
+        writeSeparator()
 
         // --- DADOS DO CLIENTE E ENTREGA ---
-        out.writeCmd(0x1B, 0x61, 0x00) // Esquerda
-        out.write(bodyFont)
+        out.writeCmd(0x1B, 0x61, 0x00)
+        out.write(lineSpaceBody)
 
         val clienteNome = when {
             usuario != null && !isVazio(usuario.optString("nome")) -> usuario.optString("nome")
@@ -242,23 +268,22 @@ class EscPosReceiptBuilder(private val config: PrinterConfig) {
             else -> "RETIRADA / BALCAO"
         }
 
-        out.writeLabelValue("CLIENTE:", clienteNome, cols)
+        out.writeLabelValue("CLIENTE:", clienteNome, cols, bodyBold, bodyNormal)
         if (clienteFone.isNotEmpty()) {
-            out.writeLabelValue("FONE:", clienteFone, cols)
+            out.writeLabelValue("FONE:", clienteFone, cols, bodyBold, bodyNormal)
         }
-        out.writeLabelValue("TIPO:", tipoPedido, cols)
+        out.writeLabelValue("TIPO:", tipoPedido, cols, bodyBold, bodyNormal)
         if (temEndereco) {
-            out.writeLabelValue("END:", endereco, cols)
+            out.writeLabelValue("END:", endereco, cols, bodyBold, bodyNormal)
         }
 
-        out.writeCmd(0x1B, 0x21, 0x00)
-        out.writeLine(sep)
+        writeSeparator()
 
         // --- ITENS DO PEDIDO (2 COLUNAS ALINHADAS) ---
         out.writeCmd(0x1B, 0x61, 0x00)
-        out.writeCmd(0x1B, 0x45, 0x01)
+        out.write(lineSpaceBody)
+        out.write(bodyBold)
         out.writeLine("ITENS:")
-        out.writeCmd(0x1B, 0x45, 0x00)
 
         if (itens.length() > 0) {
             for (idx in 0 until itens.length()) {
@@ -280,17 +305,14 @@ class EscPosReceiptBuilder(private val config: PrinterConfig) {
                 val qtd = item.optInt("quantidade", 1).coerceAtLeast(1)
                 val subtotalStr = formatBRL(item.optDouble("subtotal", 0.0))
 
-                val itemLines = formatTwoColumns("${qtd}x $nomeProduto", subtotalStr, cols)
-                if (isGrande) {
-                    out.writeCmd(0x1B, 0x21, 0x18)
-                } else {
-                    out.write(bodyFont)
+                out.write(if (isPequena) lineSpaceBody else lineSpaceTall)
+                out.write(itemTitleFont)
+                for (l in formatTwoColumns("${qtd}x $nomeProduto", subtotalStr, cols)) {
+                    out.writeLine(l)
                 }
-                out.writeCmd(0x1B, 0x45, 0x01)
-                for (l in itemLines) out.writeLine(l)
-                out.writeCmd(0x1B, 0x45, 0x00)
 
-                out.write(bodyFont)
+                out.write(lineSpaceBody)
+                out.write(bodyNormal)
                 if (temAdicionaisEstruturados && adicionais != null) {
                     for (a in 0 until adicionais.length()) {
                         val ad = adicionais.optJSONObject(a) ?: continue
@@ -310,53 +332,56 @@ class EscPosReceiptBuilder(private val config: PrinterConfig) {
                     }
                 }
 
-                if (idx < itens.length() - 1 && (temAdicionaisEstruturados || embedded.isNotEmpty())) {
-                    out.writeLine("")
+                if (idx < itens.length() - 1) {
+                    feedSmall()
                 }
             }
         } else {
-            out.write(bodyFont)
+            out.write(bodyNormal)
             out.writeLine("Nenhum item informado.")
         }
 
         // --- OBSERVAÇÕES ---
         val obs = compra.optString("observacoes", "")
         if (!isVazio(obs)) {
-            out.writeLine("")
-            out.write(bodyFont)
-            out.writeLabelValue("OBS:", obs, cols)
+            feedSmall()
+            out.write(lineSpaceBody)
+            out.writeLabelValue("OBS:", obs, cols, bodyBold, bodyNormal)
         }
 
-        out.writeCmd(0x1B, 0x21, 0x00)
-        out.writeLine(sep)
+        writeSeparator()
 
         // --- RESUMO FINANCEIRO (2 COLUNAS ALINHADAS À DIREITA) ---
         out.writeCmd(0x1B, 0x61, 0x00)
-        out.writeCmd(0x1B, 0x21, 0x00)
+        out.write(lineSpaceBody)
 
         val taxaEntrega = compra.optDouble("taxa_entrega", 0.0)
         if (!isVazio(compra.opt("taxa_entrega")) && taxaEntrega > 0.0) {
-            out.writeCmd(0x1B, 0x45, 0x01)
+            out.write(bodyBold)
             for (l in formatTwoColumns("TAXA ENTREGA:", formatBRL(taxaEntrega), cols)) {
                 out.writeLine(l)
             }
-            out.writeCmd(0x1B, 0x45, 0x00)
         }
 
         if (!isVazio(compra.opt("valor_total"))) {
+            out.write(lineSpaceTall)
             if (isPequena) {
-                out.writeCmd(0x1B, 0x21, 0x08)
-            } else {
                 out.writeCmd(0x1B, 0x21, 0x18)
+                for (l in formatTwoColumns("TOTAL:", formatBRL(compra.optDouble("valor_total", 0.0)), cols)) {
+                    out.writeLine(l)
+                }
+            } else {
+                out.writeCmd(0x1B, 0x21, 0x38) // Dupla largura + dupla altura + negrito
+                for (l in formatTwoColumns("TOTAL:", formatBRL(compra.optDouble("valor_total", 0.0)), cols / 2)) {
+                    out.writeLine(l)
+                }
             }
-            for (l in formatTwoColumns("TOTAL:", formatBRL(compra.optDouble("valor_total", 0.0)), cols)) {
-                out.writeLine(l)
-            }
-            out.writeCmd(0x1B, 0x21, 0x00)
+            out.write(lineSpaceBody)
         }
 
         val formaPgto = compra.optString("forma_pagamento", "")
         if (!isVazio(formaPgto)) {
+            out.write(bodyNormal)
             for (l in formatTwoColumns("PAGAMENTO:", formaPgto, cols)) {
                 out.writeLine(l)
             }
@@ -364,6 +389,7 @@ class EscPosReceiptBuilder(private val config: PrinterConfig) {
 
         val trocoPara = compra.optDouble("troco_para", 0.0)
         if (!isVazio(compra.opt("troco_para")) && trocoPara > 0.0) {
+            out.write(bodyNormal)
             for (l in formatTwoColumns("TROCO PARA:", formatBRL(trocoPara), cols)) {
                 out.writeLine(l)
             }
@@ -371,21 +397,20 @@ class EscPosReceiptBuilder(private val config: PrinterConfig) {
 
         // --- SEGUNDA VIA RODAPÉ ---
         if (isSegundaVia) {
+            feedSmall()
             out.writeCmd(0x1B, 0x61, 0x01)
-            out.writeCmd(0x1B, 0x45, 0x01)
-            out.writeLine("")
+            out.write(lineSpaceSep)
+            out.write(bold1x1)
             out.writeLine("*** SEGUNDA VIA ***")
-            out.writeCmd(0x1B, 0x45, 0x00)
         }
 
-        out.writeCmd(0x1B, 0x21, 0x00)
-        out.writeLine(sep)
+        writeSeparator()
 
         // Linhas extras para corte
         val extraLines = config.extraLines.coerceIn(0, 10)
         out.writeCmd(0x1B, 0x64, extraLines)
 
-        // Corte de papel (guilhotina) - GS V 66 0
+        // Corte de papel (guillotine) - GS V 66 0
         out.writeCmd(0x1D, 0x56, 0x42, 0x00)
 
         return out.toByteArray()

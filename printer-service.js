@@ -447,7 +447,7 @@ class PrinterService {
 
   // ============================================
   // MONTAGEM DO CUPOM PREMIUM (ESC/POS)
-  // Visual limpo inspirado na Comanda Operacional do ProIA Gestão
+  // 3 tamanhos reais (pequena / media / grande) + entrelinha respirada
   // ============================================
   buildReceipt(compra, itens, usuario = null, isSegundaVia = false) {
     const parts = [];
@@ -455,42 +455,71 @@ class PrinterService {
     const sep = this.getSeparator();
     const isGrande = this.config.fontSize === 'grande';
     const isPequena = this.config.fontSize === 'pequena';
-    const bodyFont = this.getFontCommand();
-    const boldOn = Buffer.from([0x1B, 0x45, 0x01]);
-    const boldOff = Buffer.from([0x1B, 0x45, 0x00]);
+    const isMedia = !isGrande && !isPequena;
+
     const alignLeft = Buffer.from([0x1B, 0x61, 0x00]);
     const alignCenter = Buffer.from([0x1B, 0x61, 0x01]);
-    const normalMode = Buffer.from([0x1B, 0x21, 0x00]);
 
+    // Modos de fonte calibrados para cada tamanho
+    // pequena: corpo 12x24 normal (0x00), destaque 12x24 negrito (0x08), total 12x48 negrito (0x18)
+    // media:   corpo 12x24 normal/negrito com entrelinha ampla, itens 12x48 negrito (0x18), total 24x48 negrito (0x38)
+    // grande:  corpo TODO em 12x48 (0x10 normal / 0x18 negrito) com entrelinha 62 dots, total 24x48 negrito (0x38)
+    const bodyNormal = isGrande ? Buffer.from([0x1B, 0x21, 0x10]) : Buffer.from([0x1B, 0x21, 0x00]);
+    const bodyBold   = isGrande ? Buffer.from([0x1B, 0x21, 0x18]) : Buffer.from([0x1B, 0x21, 0x08]);
+    const itemTitleFont = isPequena ? Buffer.from([0x1B, 0x21, 0x08]) : Buffer.from([0x1B, 0x21, 0x18]);
+    const normal1x1  = Buffer.from([0x1B, 0x21, 0x00]);
+    const bold1x1    = Buffer.from([0x1B, 0x21, 0x08]);
+
+    // Entrelinhas (ESC 3 n) bem respiradas para nunca grudar
+    const lineSpaceBody = isGrande
+      ? Buffer.from([0x1B, 0x33, 62]) // 48 dots altura + 14 dots respiro
+      : (isMedia ? Buffer.from([0x1B, 0x33, 42]) : Buffer.from([0x1B, 0x33, 36]));
+    const lineSpaceTall = Buffer.from([0x1B, 0x33, 62]); // para linhas de dupla altura (48 dots)
+    const lineSpaceSep  = Buffer.from([0x1B, 0x33, 34]); // separadores limpos
+
+    const feedSmall = () => parts.push(Buffer.from([0x1B, 0x4A, 12])); // ESC J 12 (respiro sutil entre blocos)
     const pushLine = (txt) => parts.push(Buffer.from(txt + '\n', 'ascii'));
+
+    const pushSeparator = () => {
+      feedSmall();
+      parts.push(alignLeft);
+      parts.push(lineSpaceSep);
+      parts.push(normal1x1);
+      pushLine(sep);
+      parts.push(lineSpaceBody);
+      feedSmall();
+    };
+
     const pushLabelValue = (label, value) => {
       const fullText = `${label} ${this.removeAcentos(value)}`;
       const lines = this.wrapText(fullText, cols);
       lines.forEach((line, idx) => {
         if (idx === 0 && line.startsWith(label)) {
-          parts.push(boldOn);
+          parts.push(bodyBold);
           parts.push(Buffer.from(label, 'ascii'));
-          parts.push(boldOff);
+          parts.push(bodyNormal);
           pushLine(line.slice(label.length));
         } else {
+          parts.push(bodyNormal);
           pushLine(line);
         }
       });
     };
 
-    // Reset impressora + Code Page PC437 + letter-spacing compacto (0) + line-spacing elegante
+    // Reset impressora + Code Page PC437 + letter-spacing 0 + entrelinha respirada
     parts.push(Buffer.from([0x1B, 0x40]));
     parts.push(Buffer.from([0x1B, 0x74, 0x00]));
-    parts.push(Buffer.from([0x1B, 0x20, 0x00])); // ESC SP 0 (letras mais juntas e limpas)
-    parts.push(Buffer.from([0x1B, 0x33, 28]));   // ESC 3 28 (entrelinha equilibrada)
+    parts.push(Buffer.from([0x1B, 0x20, 0x00])); // ESC SP 0
+    parts.push(lineSpaceBody);
 
     // --- SEGUNDA VIA CABEÇALHO ---
     if (isSegundaVia) {
       parts.push(alignCenter);
-      parts.push(Buffer.from([0x1B, 0x21, 0x08]));
+      parts.push(lineSpaceSep);
+      parts.push(bold1x1);
       pushLine('*** SEGUNDA VIA ***');
-      parts.push(normalMode);
-      pushLine(sep);
+      parts.push(normal1x1);
+      feedSmall();
     }
 
     // --- CABEÇALHO PREMIUM CENTRALIZADO ---
@@ -499,7 +528,7 @@ class PrinterService {
       ? this.removeAcentos(this.config.nomeLoja).toUpperCase()
       : 'PROIA DELIVERY';
 
-    // Nome da loja com destaque proporcional (dupla largura+altura se couber em 1 linha)
+    parts.push(lineSpaceTall);
     if (nomeLoja.length <= Math.floor(cols / 2)) {
       parts.push(Buffer.from([0x1B, 0x21, 0x38])); // Dupla altura + dupla largura + negrito
       pushLine(nomeLoja);
@@ -508,16 +537,16 @@ class PrinterService {
       for (const l of this.wrapText(nomeLoja, cols)) pushLine(l);
     }
 
-    parts.push(normalMode);
-    parts.push(boldOn);
+    parts.push(lineSpaceBody);
+    parts.push(bodyBold);
     pushLine(`COMANDA OPERACIONAL #${compra.id}`);
-    parts.push(boldOff);
+    parts.push(bodyNormal);
     pushLine(this.formatDataComanda(compra.created_at));
-    pushLine(sep);
+    pushSeparator();
 
     // --- DADOS DO CLIENTE E ENTREGA ---
     parts.push(alignLeft);
-    parts.push(bodyFont);
+    parts.push(lineSpaceBody);
 
     let clienteNome = 'Cliente';
     if (usuario && !this.isVazio(usuario.nome)) {
@@ -549,14 +578,13 @@ class PrinterService {
       pushLabelValue('END:', compra.endereco_entrega);
     }
 
-    parts.push(normalMode);
-    pushLine(sep);
+    pushSeparator();
 
     // --- ITENS DO PEDIDO (2 COLUNAS ALINHADAS) ---
     parts.push(alignLeft);
-    parts.push(boldOn);
+    parts.push(lineSpaceBody);
+    parts.push(bodyBold);
     pushLine('ITENS:');
-    parts.push(boldOff);
 
     if (itens && itens.length > 0) {
       itens.forEach((item, idx) => {
@@ -569,15 +597,16 @@ class PrinterService {
         const qtd = item.quantidade || 1;
         const subtotalStr = this.formatBRL(item.subtotal || 0);
 
-        // Linha principal do item: "1x Pizza Grande - 08 Fatias          R$ 50,00"
-        const itemLines = this.formatTwoColumns(`${qtd}x ${nomeProduto}`, subtotalStr, cols);
-        parts.push(isGrande ? Buffer.from([0x1B, 0x21, 0x18]) : bodyFont);
-        parts.push(boldOn);
-        for (const l of itemLines) pushLine(l);
-        parts.push(boldOff);
+        // Linha principal do item
+        parts.push(isPequena ? lineSpaceBody : lineSpaceTall);
+        parts.push(itemTitleFont);
+        for (const l of this.formatTwoColumns(`${qtd}x ${nomeProduto}`, subtotalStr, cols)) {
+          pushLine(l);
+        }
 
         // Adicionais limpos e indentados (sem duplicar!)
-        parts.push(bodyFont);
+        parts.push(lineSpaceBody);
+        parts.push(bodyNormal);
         if (temAdicionaisEstruturados) {
           item.adicionais.forEach(ad => {
             const nomeAd = this.removeAcentos(ad.nome || 'Adicional');
@@ -593,54 +622,62 @@ class PrinterService {
           });
         }
 
-        // Espaço sutil entre itens quando houver múltiplos
-        if (idx < itens.length - 1 && (temAdicionaisEstruturados || embedded.length > 0)) {
-          pushLine('');
+        // Respiro entre itens
+        if (idx < itens.length - 1) {
+          feedSmall();
         }
       });
     } else {
-      parts.push(bodyFont);
+      parts.push(bodyNormal);
       pushLine('Nenhum item informado.');
     }
 
     // --- OBSERVAÇÕES ---
     if (!this.isVazio(compra.observacoes)) {
-      pushLine('');
-      parts.push(bodyFont);
+      feedSmall();
+      parts.push(lineSpaceBody);
       pushLabelValue('OBS:', compra.observacoes);
     }
 
-    parts.push(normalMode);
-    pushLine(sep);
+    pushSeparator();
 
     // --- RESUMO FINANCEIRO (2 COLUNAS ALINHADAS À DIREITA) ---
     parts.push(alignLeft);
-    parts.push(normalMode);
+    parts.push(lineSpaceBody);
 
     if (!this.isVazio(compra.taxa_entrega) && Number(compra.taxa_entrega) > 0) {
-      parts.push(boldOn);
+      parts.push(bodyBold);
       for (const l of this.formatTwoColumns('TAXA ENTREGA:', this.formatBRL(compra.taxa_entrega), cols)) {
         pushLine(l);
       }
-      parts.push(boldOff);
     }
 
     if (!this.isVazio(compra.valor_total)) {
-      // TOTAL em destaque (negrito + dupla altura em 58/80mm)
-      parts.push(isPequena ? Buffer.from([0x1B, 0x21, 0x08]) : Buffer.from([0x1B, 0x21, 0x18]));
-      for (const l of this.formatTwoColumns('TOTAL:', this.formatBRL(compra.valor_total), cols)) {
-        pushLine(l);
+      parts.push(lineSpaceTall);
+      if (isPequena) {
+        parts.push(Buffer.from([0x1B, 0x21, 0x18])); // 12x48 negrito
+        for (const l of this.formatTwoColumns('TOTAL:', this.formatBRL(compra.valor_total), cols)) {
+          pushLine(l);
+        }
+      } else {
+        // media e grande: TOTAL em 24x48 (dupla largura + dupla altura + negrito) usando cols/2 para alinhar exato!
+        parts.push(Buffer.from([0x1B, 0x21, 0x38]));
+        for (const l of this.formatTwoColumns('TOTAL:', this.formatBRL(compra.valor_total), Math.floor(cols / 2))) {
+          pushLine(l);
+        }
       }
-      parts.push(normalMode);
+      parts.push(lineSpaceBody);
     }
 
     if (!this.isVazio(compra.forma_pagamento)) {
+      parts.push(bodyNormal);
       for (const l of this.formatTwoColumns('PAGAMENTO:', compra.forma_pagamento, cols)) {
         pushLine(l);
       }
     }
 
     if (!this.isVazio(compra.troco_para) && Number(compra.troco_para) > 0) {
+      parts.push(bodyNormal);
       for (const l of this.formatTwoColumns('TROCO PARA:', this.formatBRL(compra.troco_para), cols)) {
         pushLine(l);
       }
@@ -648,15 +685,14 @@ class PrinterService {
 
     // --- SEGUNDA VIA RODAPÉ ---
     if (isSegundaVia) {
+      feedSmall();
       parts.push(alignCenter);
-      parts.push(boldOn);
-      pushLine('');
+      parts.push(lineSpaceSep);
+      parts.push(bold1x1);
       pushLine('*** SEGUNDA VIA ***');
-      parts.push(boldOff);
     }
 
-    parts.push(normalMode);
-    pushLine(sep);
+    pushSeparator();
 
     // Linhas extras para corte
     const extraLines = parseInt(this.config.extraLines, 10) || 3;
